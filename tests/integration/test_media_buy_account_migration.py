@@ -535,14 +535,15 @@ def test_workflow_account_disagreement_is_not_hidden_by_cache(legacy):
 
 
 @pytest.mark.parametrize(
-    "arm,field",
+    "arm,status,field",
     [
-        ("submitted_with_buy_id", "media_buy_id"),
-        ("submitted_mode_only", "sandbox"),
-        ("completed_with_task_id", "task_id"),
+        ("submitted_with_buy_id", "submitted", "media_buy_id"),
+        ("submitted_mode_only", "submitted", "sandbox"),
+        ("completed_with_task_id", "completed", "task_id"),
+        ("failed", "failed", "status"),
     ],
 )
-def test_cache_response_arm_must_match_its_persisted_status(legacy, arm, field):
+def test_cache_response_arm_must_match_its_persisted_status(legacy, arm, status, field):
     engine, url = legacy
     _buy(engine, "mb_legacy_1", request={"account": _ref(True)})
     step = _workflow(engine, "mb_legacy_1")
@@ -551,17 +552,18 @@ def test_cache_response_arm_must_match_its_persisted_status(legacy, arm, field):
         response["media_buy_id"] = "mb_legacy_1"
     if arm != "submitted_with_buy_id":
         response["sandbox"] = True
+    if arm == "failed":
+        del response["task_id"]
     _cache(engine, "mb_legacy_1", response=response)
-    if arm != "submitted_mode_only":
-        status = "submitted" if arm == "submitted_with_buy_id" else "completed"
-        with engine.begin() as conn:
-            conn.execute(
-                text(
-                    "UPDATE idempotency_attempts SET response_envelope = "
-                    "jsonb_set(response_envelope, '{status}', to_jsonb(CAST(:status AS text)))"
-                ),
-                {"status": status},
-            )
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE idempotency_attempts SET response_envelope = "
+                "jsonb_set(response_envelope, '{status}', to_jsonb(CAST(:status AS text)))"
+            ),
+            {"status": status},
+        )
+    before = row_xmins(engine, table="media_buys", key_column="media_buy_id", tenant_id=_TENANT)
     reason = f"conflicting_create_response:{field}"
     with pytest.raises(RuntimeError, match=reason) as failure:
         run_alembic_upgrade(url, _REVISION)
@@ -570,6 +572,9 @@ def test_cache_response_arm_must_match_its_persisted_status(legacy, arm, field):
         in str(failure.value).splitlines()
     )
     assert _accounts(engine) == {"mb_legacy_1": None}
+    assert row_xmins(engine, table="media_buys", key_column="media_buy_id", tenant_id=_TENANT) == before
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == _PREVIOUS
 
 
 @pytest.mark.parametrize("submitted", [False, True])
