@@ -27,6 +27,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.requires_db]
 
 _REVISION = "5b0563cb0ac6"
 _PREVIOUS = "a3a9e980762e"
+_SIGNING_REVISION = "b8d3e5f1a207"
+_PREVIOUS_HEADS = {_PREVIOUS, _SIGNING_REVISION}
 _TENANT = "account_migration"
 _PRINCIPAL = "buyer"
 
@@ -40,6 +42,7 @@ def legacy(migration_db):
         tenant_name="Account migration",
         subdomain="account-migration",
     )
+    run_alembic_upgrade(url, _SIGNING_REVISION)
     seed_principal(engine, tenant_id=_TENANT, principal_id=_PRINCIPAL)
     for account_id, sandbox, brand_id in (
         ("acc_live", None, None),
@@ -385,7 +388,7 @@ def test_conflicting_evidence_aborts_entire_upgrade(legacy, kind, reason):
     )
     assert _accounts(engine) == {"safe": None, "unsafe": None}
     with engine.connect() as conn:
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == _PREVIOUS
+        assert set(conn.execute(text("SELECT version_num FROM alembic_version")).scalars()) == _PREVIOUS_HEADS
 
 
 def test_projected_idempotency_collision_names_both_buys_and_rolls_back(legacy):
@@ -417,6 +420,9 @@ def test_constraint_and_downgrade_preserve_recovered_account(legacy):
         conn.execute(text("DELETE FROM accounts WHERE account_id='acc_sandbox'"))
     assert failure.value.orig.pgcode == "23503"
     run_alembic_downgrade(url, _PREVIOUS)
+    with engine.connect() as conn:
+        assert set(conn.execute(text("SELECT version_num FROM alembic_version")).scalars()) == _PREVIOUS_HEADS
+    assert inspect(engine).has_table("principal_signing_keyids")
     assignment_fk = next(
         fk
         for fk in inspect(engine).get_foreign_keys("creative_assignments")
@@ -535,14 +541,15 @@ def test_workflow_account_disagreement_is_not_hidden_by_cache(legacy):
 
 
 @pytest.mark.parametrize(
-    "arm,field",
+    "arm,status,field",
     [
-        ("submitted_with_buy_id", "media_buy_id"),
-        ("submitted_mode_only", "sandbox"),
-        ("completed_with_task_id", "task_id"),
+        ("submitted_with_buy_id", "submitted", "media_buy_id"),
+        ("submitted_mode_only", "submitted", "sandbox"),
+        ("completed_with_task_id", "completed", "task_id"),
+        ("failed", "failed", "status"),
     ],
 )
-def test_cache_response_arm_must_match_its_persisted_status(legacy, arm, field):
+def test_cache_response_arm_must_match_its_persisted_status(legacy, arm, status, field):
     engine, url = legacy
     _buy(engine, "mb_legacy_1", request={"account": _ref(True)})
     step = _workflow(engine, "mb_legacy_1")
@@ -551,17 +558,18 @@ def test_cache_response_arm_must_match_its_persisted_status(legacy, arm, field):
         response["media_buy_id"] = "mb_legacy_1"
     if arm != "submitted_with_buy_id":
         response["sandbox"] = True
+    if arm == "failed":
+        del response["task_id"]
     _cache(engine, "mb_legacy_1", response=response)
-    if arm != "submitted_mode_only":
-        status = "submitted" if arm == "submitted_with_buy_id" else "completed"
-        with engine.begin() as conn:
-            conn.execute(
-                text(
-                    "UPDATE idempotency_attempts SET response_envelope = "
-                    "jsonb_set(response_envelope, '{status}', to_jsonb(CAST(:status AS text)))"
-                ),
-                {"status": status},
-            )
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE idempotency_attempts SET response_envelope = "
+                "jsonb_set(response_envelope, '{status}', to_jsonb(CAST(:status AS text)))"
+            ),
+            {"status": status},
+        )
+    before = row_xmins(engine, table="media_buys", key_column="media_buy_id", tenant_id=_TENANT)
     reason = f"conflicting_create_response:{field}"
     with pytest.raises(RuntimeError, match=reason) as failure:
         run_alembic_upgrade(url, _REVISION)
@@ -570,6 +578,9 @@ def test_cache_response_arm_must_match_its_persisted_status(legacy, arm, field):
         in str(failure.value).splitlines()
     )
     assert _accounts(engine) == {"mb_legacy_1": None}
+    assert row_xmins(engine, table="media_buys", key_column="media_buy_id", tenant_id=_TENANT) == before
+    with engine.connect() as conn:
+        assert set(conn.execute(text("SELECT version_num FROM alembic_version")).scalars()) == _PREVIOUS_HEADS
 
 
 @pytest.mark.parametrize("submitted", [False, True])
