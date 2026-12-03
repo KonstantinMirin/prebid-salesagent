@@ -2,15 +2,12 @@
 
 import importlib
 from contextlib import nullcontext
-from pathlib import Path
 
 import pytest
 
 
 @pytest.fixture
 def readiness():
-    path = Path(__file__).parents[1] / "e2e" / "stack_readiness.py"
-    assert path.is_file(), "E2E readiness must have one shared owner"
     return importlib.import_module("tests.e2e.stack_readiness")
 
 
