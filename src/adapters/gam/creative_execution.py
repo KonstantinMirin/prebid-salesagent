@@ -26,6 +26,7 @@ from src.adapters.gam.update_execution import (
     _write_fields,
 )
 from src.adapters.gam.utils.error_handler import GAM_CALL_ERRORS, map_gam_exception
+from src.adapters.gam_implementation_config_schema import GAMProductConfig
 from src.core.adapter_transaction import register_vendor_rollback
 from src.core.adapter_types import (
     AssignmentToTraffic,
@@ -116,20 +117,26 @@ def _review_facts(
     return ([], prior_holds, observed) if assignment.serving else (prior_holds + observed, [], [])
 
 
-def _placement_route(assignment: AssignmentToTraffic, line: object) -> str | ErrorProblem | None:
+def _placement_route(placed: Placement, assignment: AssignmentToTraffic, line: object) -> str | ErrorProblem | None:
     if not assignment.placement_refs:
         return None
     routes = {safe_get(row, "name") for row in safe_get(line, "creativeTargetings") or ()}
     requested = [ref.placement_id for ref in assignment.placement_refs]
-    # No silently selected first reference or guessed product alias.
-    if len(requested) != 1 or requested[0] not in routes:
+    config = placed.product_configs.get(assignment.package_id)
+    aliases = (
+        {rule.placement_id: rule.targeting_name for rule in config.placement_targeting}
+        if isinstance(config, GAMProductConfig)
+        else {}
+    )
+    names = {aliases.get(placement) for placement in requested}
+    if len(names) != 1 or None in names or not names.issubset(routes):
         return ErrorProblem(
             code=ErrorCode.UNSUPPORTED_FEATURE,
             field="placement_refs",
             package_id=assignment.package_id,
             rejected_value=requested,
         )
-    return requested[0]
+    return next(iter(names))
 
 
 def _resolve_booked_slots(
@@ -208,7 +215,7 @@ def plan_creatives(
             held.extend(suppress)
             releases.extend(release)
             replaced.extend(retire)
-            route = _placement_route(assignment, line)
+            route = _placement_route(placed, assignment, line)
             if isinstance(route, ErrorProblem):
                 problems.append(route)
             elif route is not None:

@@ -4,13 +4,13 @@ Factories seed the actual predecessor owners; SQL assertions grade schema and ro
 """
 
 import pytest
-from sqlalchemy import inspect, text
+from sqlalchemy import bindparam, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from src.core.adapter_types import Placement
+from src.core.database.json_type import JSONType
 from src.core.database.models import AdapterConfig, Tenant
 from src.core.database.repositories.placement import PlacementRepository
-from src.core.database.repositories.product import ProductRepository
 from tests.factories import AdapterConfigFactory, MediaBuyFactory, MediaPackageFactory, ProductFactory, TenantFactory
 from tests.factories.account import DEFAULT_TEST_ACCOUNT_ID
 from tests.factories.media_buy import request_package
@@ -58,19 +58,11 @@ def _booked_source(engine, buy_id, connection_id, *, product_id="catalog", expli
             tenant=tenant,
             media_buy_id=buy_id,
             raw_request={
-                "packages": [
-                    request_package(
-                        product_id=product_id if isinstance(product_id, str) else "catalog", package_id="pkg"
-                    )
-                ],
+                "packages": [request_package(product_id=product_id, package_id="pkg")],
                 "account": {"account_id": DEFAULT_TEST_ACCOUNT_ID},
             },
         )
-        package = MediaPackageFactory(media_buy=buy, package_id="pkg")
-        # The historical JSON column itself permits malformed/missing attribution.
-        # Factory request validation is not the subject of this migration preflight.
-        package.package_config = {"product_id": product_id}
-        session.commit()
+        MediaPackageFactory(media_buy=buy, package_id="pkg", package_config={"product_id": product_id})
         PlacementRepository(session, _TENANT).save(
             Placement(
                 media_buy_id=buy_id,
@@ -133,9 +125,14 @@ def test_upgrade_binds_only_actual_original_and_preserves_deleted_product_histor
                 {"cid": _TENANT},
             )
     # New multi-connection choices are deliberately lost on downgrade, not guessed.
-    with bound_factory_session(bind=engine) as session:
-        ProductRepository(session, _TENANT).add_connection("catalog", "opaque-extra")
-        session.commit()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO product_connections (tenant_id, product_id, connection_id, config_document) "
+                "VALUES (:tenant, 'catalog', 'opaque-extra', '{}'::jsonb)"
+            ),
+            {"tenant": _TENANT},
+        )
     run_alembic_downgrade(url, _PREVIOUS)
     assert not inspect(engine).has_table("product_connections")
     assert _source_rows(engine) == before
@@ -144,8 +141,17 @@ def test_upgrade_binds_only_actual_original_and_preserves_deleted_product_histor
 @pytest.mark.parametrize("reference", [None, 123, "", "  "])
 def test_missing_or_malformed_explicit_product_reference_refuses_without_coercion(previous, reference):
     engine, url = previous
-    _booked_source(engine, "invalid-product-reference", _TENANT, product_id=reference)
+    _booked_source(engine, "invalid-product-reference", _TENANT)
     run_alembic_downgrade(url, _PREVIOUS)
+    # This predecessor allowed malformed attribution. New bookings must always name their bought product.
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE media_packages SET package_config=:config "
+                "WHERE media_buy_id='invalid-product-reference' AND package_id='pkg'"
+            ).bindparams(bindparam("config", type_=JSONType())),
+            {"config": {"product_id": reference}},
+        )
     before = _source_rows(engine)
     with pytest.raises(RuntimeError, match="missing or malformed explicit product attribution"):
         run_alembic_upgrade(url, _REVISION)
